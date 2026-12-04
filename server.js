@@ -9,7 +9,7 @@ const { correoCodigo, correoBienvenida, correoPasswordCambiada, correoAlertaPadr
 const { analizarTexto } = require('./riesgo');
 
 if (!process.env.JWT_SECRET) { console.error('Falta la variable JWT_SECRET'); process.exit(1); }
-if (process.env.JWT_SECRET.length < 32) console.warn('[seguridad] JWT_SECRET es corto: usa al menos 32 caracteres aleatorios.');
+if (process.env.JWT_SECRET.length < 32) { console.error('JWT_SECRET debe tener al menos 32 caracteres aleatorios.'); process.exit(1); }
 
 const app = express();
 const PORT = process.env.PORT || 10000;
@@ -22,15 +22,23 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
   next();
 });
 
 const dbUrl = process.env.DATABASE_URL || '';
 const esLocal = /localhost|127\.0\.0\.1/.test(dbUrl);
-const pool = new Pool({ connectionString: dbUrl, ssl: esLocal ? false : { rejectUnauthorized: false } });
+// Con DB_CA (certificado de la base) se verifica el servidor; sin él, la conexión cifra pero no verifica.
+const dbCA = process.env.DB_CA ? process.env.DB_CA.replace(/\\n/g, '\n') : null;
+if (!esLocal && !dbCA) console.warn('[seguridad] Falta DB_CA: la conexión a la base no verifica el certificado del servidor.');
+const pool = new Pool({ connectionString: dbUrl, ssl: esLocal ? false : dbCA ? { ca: dbCA, rejectUnauthorized: true } : { rejectUnauthorized: false } });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Validadores de entrada: rechazan tipos inesperados y textos enormes antes de tocar la base.
+const cadena = (v, max) => (typeof v === 'string' && v.trim().length > 0 && v.length <= max ? v : null);
+const numeroEn = (v, min, max) => (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : null);
 
 // Valida el token y que no haya sido invalidado (cambio de contraseña en otro dispositivo).
 async function autenticar(req, res, next) {
@@ -40,7 +48,7 @@ async function autenticar(req, res, next) {
   if (!token) return res.status(401).json({ error: 'Token inválido' });
   const expirada = () => res.status(403).json({ error: 'Sesión expirada, vuelve a iniciar sesión' });
   let payload;
-  try { payload = jwt.verify(token, process.env.JWT_SECRET); } catch { return expirada(); }
+  try { payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] }); } catch { return expirada(); }
   try {
     const r = await pool.query('SELECT sesion_version FROM usuarios WHERE id = $1', [payload.id]);
     if (!r.rows[0] || (payload.v ?? 1) !== r.rows[0].sesion_version) return expirada();
@@ -63,7 +71,7 @@ function errorPassword(p, correo = '') {
 }
 const soloPadres = (req, res, next) => (req.usuario.rol !== 'padre' ? res.status(403).json({ error: 'Solo padres' }) : next());
 const soloHijos = (req, res, next) => (req.usuario.rol !== 'hijo' ? res.status(403).json({ error: 'Solo hijos' }) : next());
-const firmar = (u) => jwt.sign({ id: u.id, email: u.email, rol: u.rol, v: u.sesion_version ?? 1 }, process.env.JWT_SECRET, { expiresIn: '7d' });
+const firmar = (u) => jwt.sign({ id: u.id, email: u.email, rol: u.rol, v: u.sesion_version ?? 1 }, process.env.JWT_SECRET, { expiresIn: '7d', algorithm: 'HS256' });
 
 // ---------- Utilidades de seguridad ----------
 const ALFA_REC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -76,6 +84,11 @@ function limitar(clave, max = 5, ventanaMs = 15 * 60 * 1000) {
   if (fila.length >= max) { intentos.set(clave, fila); return false; }
   fila.push(ahora); intentos.set(clave, fila); return true;
 }
+// Evita que el mapa de intentos crezca sin límite bajo ataque: borra las llaves sin intentos en la última hora.
+setInterval(() => {
+  const ahora = Date.now();
+  for (const [k, v] of intentos) if (!v.some((t) => ahora - t < 60 * 60 * 1000)) intentos.delete(k);
+}, 10 * 60 * 1000).unref();
 
 // Crea lo que falte en la base de datos al arrancar (no borra nada).
 async function prepararBD() {
@@ -101,6 +114,16 @@ async function prepararBD() {
       );
       ALTER TABLE alertas_ia ADD COLUMN IF NOT EXISTS categoria TEXT;
       ALTER TABLE alertas_ia ADD COLUMN IF NOT EXISTS notificada BOOLEAN DEFAULT FALSE;
+
+      CREATE TABLE IF NOT EXISTS uso_apps_diario (
+        hijo_id UUID REFERENCES usuarios(id) ON DELETE CASCADE,
+        dia DATE NOT NULL,
+        paquete TEXT NOT NULL,
+        nombre TEXT,
+        minutos INTEGER NOT NULL CHECK (minutos >= 0),
+        actualizado_en TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (hijo_id, dia, paquete)
+      );
     `);
     console.log('Base de datos lista');
   } catch (e) { console.error('No se pudo preparar la base de datos:', e.message); }
@@ -115,7 +138,7 @@ app.post('/api/auth/register', async (req, res) => {
     const { nombre, email, password, rol, pais, idioma } = req.body;
     if (!PAISES_VALIDOS.includes(pais)) return res.status(400).json({ error: 'Elige tu país' });
     const idiomaCuenta = IDIOMAS_VALIDOS.includes(idioma) ? idioma : 'es';
-    if (!nombre || !email || !password || !rol) return res.status(400).json({ error: 'Faltan campos' });
+    if (!cadena(nombre, 100) || !cadena(email, 254) || typeof password !== 'string' || !password || !rol) return res.status(400).json({ error: 'Faltan campos' });
     if (!['padre', 'hijo'].includes(rol)) return res.status(400).json({ error: 'Rol inválido' });
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Correo inválido' });
     const correo = email.trim().toLowerCase();
@@ -161,6 +184,7 @@ app.post('/api/auth/preferencias', autenticar, async (req, res) => {
 app.post('/api/auth/cerrar-sesiones', autenticar, async (req, res) => {
   try {
     const { password } = req.body;
+    if (!limitar('pw:' + req.usuario.id)) return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos.' });
     const r0 = await pool.query('SELECT password FROM usuarios WHERE id = $1', [req.usuario.id]);
     if (!r0.rows[0] || !password || !(await bcrypt.compare(String(password), r0.rows[0].password))) {
       return res.status(401).json({ error: 'Contraseña incorrecta' });
@@ -177,6 +201,7 @@ app.post('/api/auth/cerrar-sesiones', autenticar, async (req, res) => {
 app.post('/api/auth/eliminar-cuenta', autenticar, async (req, res) => {
   try {
     const { password } = req.body;
+    if (!limitar('pw:' + req.usuario.id)) return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos.' });
     const r = await pool.query('SELECT password FROM usuarios WHERE id = $1', [req.usuario.id]);
     const u = r.rows[0];
     if (!u || !password || !(await bcrypt.compare(String(password), u.password))) {
@@ -198,7 +223,7 @@ const enmascarar = (c) => String(c).replace(/^(.).*(@.*)$/, (_, p, d) => `${p}**
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
-    if (!email || !password) return res.status(400).json({ error: 'Faltan campos' });
+    if (!cadena(email, 254) || typeof password !== 'string' || password.length > 256) return res.status(400).json({ error: 'Faltan campos' });
     const correo = String(email).trim().toLowerCase();
     if (!limitar('login-ip:' + req.ip, 30)) return res.status(429).json({ error: 'Demasiados intentos desde tu red. Espera 15 minutos.' });
     if (!limitar(`login:${correo}`, 10)) return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos.' });
@@ -237,18 +262,18 @@ app.post('/api/auth/verificar-login', async (req, res) => {
     }
     await pool.query('UPDATE usuarios SET login_codigo = NULL, login_expira = NULL WHERE id = $1', [u.id]);
     await registrar(u.id, 'login', req);
-    res.json({ token: firmar(u), usuario: { id: u.id, nombre: u.nombre, email: u.email, rol: u.rol } });
+    res.json({ token: firmar(u), usuario: { id: u.id, nombre: u.nombre, email: u.email, rol: u.rol, pais: u.pais } });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
 });
 
 app.post('/api/auth/recuperar', async (req, res) => {
   try {
     const { email, codigo, password } = req.body;
-    if (!email || !codigo || !password) return res.status(400).json({ error: 'Faltan campos' });
+    if (!cadena(email, 254) || !cadena(codigo, 32) || typeof password !== 'string') return res.status(400).json({ error: 'Faltan campos' });
     const correo = String(email).trim().toLowerCase();
     const errPw = errorPassword(password, correo);
     if (errPw) return res.status(400).json({ error: errPw });
-    if (!limitar('rec:' + correo)) return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos.' });
+    if (!limitar('rec-ip:' + req.ip, 20) || !limitar('rec:' + correo)) return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos.' });
     const r = await pool.query('SELECT id, recuperacion FROM usuarios WHERE email = $1', [correo]);
     const u = r.rows[0];
     if (!u || !u.recuperacion || !(await bcrypt.compare(limpiarCodigo(codigo), u.recuperacion))) {
@@ -286,11 +311,11 @@ app.post('/api/auth/olvide', async (req, res) => {
 app.post('/api/auth/restablecer', async (req, res) => {
   try {
     const { email, codigo, password } = req.body;
-    if (!email || !codigo || !password) return res.status(400).json({ error: 'Faltan campos' });
+    if (!cadena(email, 254) || !cadena(codigo, 32) || typeof password !== 'string') return res.status(400).json({ error: 'Faltan campos' });
     const correo = String(email).trim().toLowerCase();
     const errPw = errorPassword(password, correo);
     if (errPw) return res.status(400).json({ error: errPw });
-    if (!limitar('reset:' + correo)) return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos.' });
+    if (!limitar('reset-ip:' + req.ip, 20) || !limitar('reset:' + correo)) return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos.' });
     const r = await pool.query('SELECT id, nombre, email, reset_codigo, reset_expira FROM usuarios WHERE email = $1', [correo]);
     const u = r.rows[0];
     const vigente = u && u.reset_codigo && u.reset_expira && new Date(u.reset_expira) > new Date();
@@ -361,6 +386,7 @@ app.post('/api/vincular/generar-codigo', autenticar, soloPadres, async (req, res
 
 app.post('/api/vincular/aceptar', autenticar, soloHijos, async (req, res) => {
   try {
+    if (!limitar('vincular:' + req.usuario.id, 10)) return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos.' });
     const entrada = String(req.body.codigoPadre || '').trim();
     if (!entrada) return res.status(400).json({ error: 'Código requerido' });
     // Acepta el código corto o (compatibilidad) el UUID del padre.
@@ -407,8 +433,8 @@ app.get('/api/hijos', autenticar, soloPadres, async (req, res) => {
 app.post('/api/ubicacion', autenticar, soloHijos, async (req, res) => {
   try {
     const { lat, lng, precision } = req.body;
-    if (typeof lat !== 'number' || typeof lng !== 'number') return res.status(400).json({ error: 'Coordenadas requeridas' });
-    const prec = precision == null ? null : Math.round(precision); // la columna es INTEGER
+    if (numeroEn(lat, -90, 90) === null || numeroEn(lng, -180, 180) === null) return res.status(400).json({ error: 'Coordenadas requeridas' });
+    const prec = numeroEn(precision, 0, 100000) === null ? null : Math.round(precision); // la columna es INTEGER
     const upd = await pool.query(
       'UPDATE dispositivos SET ultima_lat=$2, ultima_lng=$3, ultima_actualizacion=NOW(), precision_metros=$4 WHERE usuario_id=$1',
       [req.usuario.id, lat, lng, prec]
@@ -450,7 +476,7 @@ async function avisarPadres(hijoId, alerta) {
     if (reciente.rows.length) return 0;
   }
   const padres = await pool.query(
-    `SELECT p.email, p.nombre, h.nombre AS hijo_nombre
+    `SELECT p.email, p.nombre, p.pais, h.nombre AS hijo_nombre
      FROM vinculaciones v
      JOIN usuarios p ON p.id = v.padre_id
      JOIN usuarios h ON h.id = v.hijo_id
@@ -468,7 +494,7 @@ async function avisarPadres(hijoId, alerta) {
 app.post('/api/ia/analizar', autenticar, soloHijos, async (req, res) => {
   try {
     const { texto } = req.body;
-    if (!texto || !String(texto).trim()) return res.status(400).json({ error: 'Texto requerido' });
+    if (typeof texto !== 'string' || !texto.trim()) return res.status(400).json({ error: 'Texto requerido' });
 
     const { riesgo, categoria, palabras } = analizarTexto(texto);
     let avisado = false;
@@ -503,5 +529,84 @@ app.get('/api/ia/alertas', autenticar, soloPadres, async (req, res) => {
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error al obtener alertas' }); }
 });
 
+// ---------- USO DE APPS (solo minutos por app; nunca contenido ni URLs) ----------
+const PAQUETE_RE = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
+const DIA_RE = /^\d{4}-\d{2}-\d{2}$/;
+const diaUTC = (restarDias = 0) => new Date(Date.now() - restarDias * 86400000).toISOString().slice(0, 10);
+
+// El hijo envía los minutos de hoy por app. Reemplaza lo que ya estaba para ese día.
+app.post('/api/uso', autenticar, soloHijos, async (req, res) => {
+  try {
+    const { dia, apps } = req.body;
+    if (typeof dia !== 'string' || !DIA_RE.test(dia)) return res.status(400).json({ error: 'Día inválido' });
+    // Solo días recientes: de hace 2 días a mañana (por diferencias de zona horaria).
+    if (dia < diaUTC(2) || dia > diaUTC(-1)) return res.status(400).json({ error: 'Día fuera de rango' });
+    if (!Array.isArray(apps) || apps.length > 200) return res.status(400).json({ error: 'Lista de apps inválida' });
+
+    // Un registro por paquete: ON CONFLICT no puede tocar dos veces la misma fila.
+    const mapa = new Map();
+    for (const a of apps) {
+      const paquete = String(a?.paquete || '');
+      const minutos = Number(a?.minutos);
+      if (paquete.length > 200 || !PAQUETE_RE.test(paquete)) continue;
+      if (!Number.isInteger(minutos) || minutos < 0 || minutos > 1440) continue;
+      mapa.set(paquete, { paquete, nombre: String(a.nombre || paquete).slice(0, 100), minutos });
+    }
+    const filas = [...mapa.values()];
+
+    if (filas.length) {
+      await pool.query(
+        `INSERT INTO uso_apps_diario (hijo_id, dia, paquete, nombre, minutos, actualizado_en)
+         SELECT $1::uuid, $2::date, t.paquete, t.nombre, t.minutos, NOW()
+         FROM unnest($3::text[], $4::text[], $5::int[]) AS t(paquete, nombre, minutos)
+         ON CONFLICT (hijo_id, dia, paquete)
+         DO UPDATE SET nombre = EXCLUDED.nombre, minutos = EXCLUDED.minutos, actualizado_en = NOW()`,
+        [req.usuario.id, dia, filas.map((f) => f.paquete), filas.map((f) => f.nombre), filas.map((f) => f.minutos)]
+      );
+    }
+    // Minimización: se borra lo que tenga más de 30 días.
+    await pool.query('DELETE FROM uso_apps_diario WHERE hijo_id = $1 AND dia < ($2::date - 30)', [req.usuario.id, dia]);
+    res.json({ mensaje: 'Guardado', apps: filas.length });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error al guardar uso' }); }
+});
+
+// Los papás vinculados consultan el uso de sus hijos de los últimos N días (1 a 30).
+app.get('/api/uso/:hijoId', autenticar, soloPadres, async (req, res) => {
+  try {
+    const { hijoId } = req.params;
+    if (!UUID_RE.test(hijoId)) return res.status(400).json({ error: 'Id inválido' });
+    const v = await pool.query('SELECT id FROM vinculaciones WHERE padre_id=$1 AND hijo_id=$2 AND activo=TRUE', [req.usuario.id, hijoId]);
+    if (v.rows.length === 0) return res.status(403).json({ error: 'Sin permiso' });
+
+    // "dias" = desde hace N días. Con 1 ya entra ayer en UTC, porque el día local del hijo puede ir atrasado.
+    const dias = Math.min(Math.max(parseInt(req.query.dias, 10) || 6, 1), 30);
+    const r = await pool.query(
+      `SELECT to_char(dia, 'YYYY-MM-DD') AS dia, paquete, nombre, minutos
+       FROM uso_apps_diario
+       WHERE hijo_id = $1 AND dia >= $2::date
+       ORDER BY dia DESC, minutos DESC`,
+      [hijoId, diaUTC(dias)]
+    );
+
+    const porDia = new Map();
+    for (const f of r.rows) {
+      if (!porDia.has(f.dia)) porDia.set(f.dia, { dia: f.dia, total_minutos: 0, apps: [] });
+      const d = porDia.get(f.dia);
+      d.total_minutos += f.minutos;
+      d.apps.push({ paquete: f.paquete, nombre: f.nombre, minutos: f.minutos });
+    }
+    const ult = await pool.query('SELECT MAX(actualizado_en) AS ultima FROM uso_apps_diario WHERE hijo_id = $1', [hijoId]);
+    res.json({ dias: [...porDia.values()], ultima_sincronizacion: ult.rows[0]?.ultima ?? null });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error al consultar uso' }); }
+});
+
 app.get('/api/salud', (req, res) => res.json({ status: 'ok', hora: new Date() }));
+// 404 y errores siempre en JSON genérico: nunca se devuelven trazas ni HTML de Express.
+app.use((req, res) => res.status(404).json({ error: 'No encontrado' }));
+app.use((err, req, res, next) => {
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'JSON inválido' });
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: 'Solicitud demasiado grande' });
+  console.error(err);
+  res.status(500).json({ error: 'Error interno' });
+});
 prepararBD().finally(() => app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`)));
