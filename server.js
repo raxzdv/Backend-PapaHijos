@@ -9,11 +9,12 @@ const { correoCodigo, correoBienvenida, correoPasswordCambiada, correoAlertaPadr
 const { analizarTexto } = require('./riesgo');
 
 if (!process.env.JWT_SECRET) { console.error('Falta la variable JWT_SECRET'); process.exit(1); }
+if (process.env.JWT_SECRET.length < 32) console.warn('[seguridad] JWT_SECRET es corto: usa al menos 32 caracteres aleatorios.');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
 app.set('trust proxy', 1);
-app.use(cors());
+app.use(cors({ origin: false })); // la app nativa no usa CORS; cerrado para reducir superficie
 app.use(express.json({ limit: '50kb' }));
 app.disable('x-powered-by');
 app.use((req, res, next) => {
@@ -87,6 +88,9 @@ async function prepararBD() {
       ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS login_codigo TEXT;
       ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS login_expira TIMESTAMP WITH TIME ZONE;
       ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS sesion_version INTEGER DEFAULT 1;
+      ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS pais TEXT;
+      ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS idioma TEXT DEFAULT 'es';
+      CREATE TABLE IF NOT EXISTS auditoria (id SERIAL PRIMARY KEY, usuario_id UUID, accion TEXT NOT NULL, ip TEXT, creado_en TIMESTAMP WITH TIME ZONE DEFAULT NOW());
       CREATE TABLE IF NOT EXISTS alertas_ia (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         hijo_id UUID REFERENCES usuarios(id) ON DELETE CASCADE,
@@ -103,9 +107,14 @@ async function prepararBD() {
 }
 
 // ---------- AUTH ----------
+const PAISES_VALIDOS = ['MX', 'US', 'CA', 'ES', 'PT', 'FR', 'BR', 'AR', 'BO', 'CL', 'CO', 'CR', 'CU', 'DO', 'EC', 'SV', 'GT', 'HN', 'NI', 'PA', 'PY', 'PE', 'UY', 'VE', 'OT'];
+const IDIOMAS_VALIDOS = ['es', 'en'];
+
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { nombre, email, password, rol } = req.body;
+    const { nombre, email, password, rol, pais, idioma } = req.body;
+    if (!PAISES_VALIDOS.includes(pais)) return res.status(400).json({ error: 'Elige tu país' });
+    const idiomaCuenta = IDIOMAS_VALIDOS.includes(idioma) ? idioma : 'es';
     if (!nombre || !email || !password || !rol) return res.status(400).json({ error: 'Faltan campos' });
     if (!['padre', 'hijo'].includes(rol)) return res.status(400).json({ error: 'Rol inválido' });
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Correo inválido' });
@@ -115,14 +124,70 @@ app.post('/api/auth/register', async (req, res) => {
     if (!limitar('reg-ip:' + req.ip, 20, 60 * 60 * 1000)) return res.status(429).json({ error: 'Demasiados registros desde tu red. Intenta más tarde.' });
     const existe = await pool.query('SELECT id FROM usuarios WHERE email = $1', [correo]);
     if (existe.rows.length > 0) return res.status(409).json({ error: 'Correo ya registrado' });
-    const hash = await bcrypt.hash(password, 10);
+    const hash = await bcrypt.hash(password, 12);
     const rec = nuevoRecuperacion();
     const r = await pool.query(
-      'INSERT INTO usuarios (nombre, email, password, rol, recuperacion) VALUES ($1,$2,$3,$4,$5) RETURNING id, nombre, email, rol, sesion_version',
-      [nombre.trim(), correo, hash, rol, await bcrypt.hash(rec, 10)]
+      'INSERT INTO usuarios (nombre, email, password, rol, recuperacion, pais, idioma) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, nombre, email, rol, sesion_version',
+      [nombre.trim(), correo, hash, rol, await bcrypt.hash(rec, 12), pais, idiomaCuenta]
     );
     correoBienvenida(r.rows[0]); // sin await: no retrasa el registro
     res.json({ token: firmar(r.rows[0]), usuario: r.rows[0], codigoRecuperacion: rec });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
+});
+
+// Registro de auditoría: quién hizo qué y desde qué IP. Nunca guarda contraseñas ni códigos.
+async function registrar(usuarioId, accion, req) {
+  try { await pool.query('INSERT INTO auditoria (usuario_id, accion, ip) VALUES ($1,$2,$3)', [usuarioId || null, accion, req.ip]); }
+  catch (err) { console.error('[auditoria]', err.message); }
+}
+
+// Cambia país e idioma de la cuenta.
+app.post('/api/auth/preferencias', autenticar, async (req, res) => {
+  try {
+    const { pais, idioma } = req.body;
+    if (pais !== undefined) {
+      if (!PAISES_VALIDOS.includes(pais)) return res.status(400).json({ error: 'País inválido' });
+      await pool.query('UPDATE usuarios SET pais = $1 WHERE id = $2', [pais, req.usuario.id]);
+    }
+    if (idioma !== undefined) {
+      if (!IDIOMAS_VALIDOS.includes(idioma)) return res.status(400).json({ error: 'Idioma inválido' });
+      await pool.query('UPDATE usuarios SET idioma = $1 WHERE id = $2', [idioma, req.usuario.id]);
+    }
+    res.json({ ok: true });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
+});
+
+// Cerrar sesión en todos los dispositivos: invalida los tokens anteriores.
+app.post('/api/auth/cerrar-sesiones', autenticar, async (req, res) => {
+  try {
+    const { password } = req.body;
+    const r0 = await pool.query('SELECT password FROM usuarios WHERE id = $1', [req.usuario.id]);
+    if (!r0.rows[0] || !password || !(await bcrypt.compare(String(password), r0.rows[0].password))) {
+      return res.status(401).json({ error: 'Contraseña incorrecta' });
+    }
+    const act = await pool.query(
+      'UPDATE usuarios SET sesion_version = sesion_version + 1 WHERE id = $1 RETURNING id, nombre, email, rol, sesion_version',
+      [req.usuario.id]);
+    await registrar(req.usuario.id, 'sesiones_cerradas', req);
+    res.json({ mensaje: 'Sesiones cerradas', token: firmar(act.rows[0]) });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
+});
+
+// Eliminar cuenta: exige la contraseña y borra los datos personales de la familia.
+app.post('/api/auth/eliminar-cuenta', autenticar, async (req, res) => {
+  try {
+    const { password } = req.body;
+    const r = await pool.query('SELECT password FROM usuarios WHERE id = $1', [req.usuario.id]);
+    const u = r.rows[0];
+    if (!u || !password || !(await bcrypt.compare(String(password), u.password))) {
+      return res.status(401).json({ error: 'Contraseña incorrecta' });
+    }
+    await registrar(req.usuario.id, 'cuenta_eliminada', req);
+    await pool.query('DELETE FROM dispositivos WHERE usuario_id = $1', [req.usuario.id]);
+    await pool.query('DELETE FROM alertas_ia WHERE hijo_id = $1', [req.usuario.id]);
+    await pool.query('DELETE FROM vinculaciones WHERE padre_id = $1 OR hijo_id = $1', [req.usuario.id]);
+    await pool.query('DELETE FROM usuarios WHERE id = $1', [req.usuario.id]);
+    res.json({ mensaje: 'Cuenta eliminada' });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
 });
 
@@ -140,11 +205,14 @@ app.post('/api/auth/login', async (req, res) => {
 
     const r = await pool.query('SELECT * FROM usuarios WHERE email = $1', [correo]);
     const u = r.rows[0];
-    if (!u || !(await bcrypt.compare(password, u.password))) return res.status(401).json({ error: 'Credenciales incorrectas' });
+    if (!u || !(await bcrypt.compare(password, u.password))) {
+      if (u) await registrar(u.id, 'login_fallido', req);
+      return res.status(401).json({ error: 'Credenciales incorrectas' });
+    }
 
     const codigo = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
     await pool.query("UPDATE usuarios SET login_codigo = $1, login_expira = NOW() + INTERVAL '10 minutes' WHERE id = $2",
-      [await bcrypt.hash(codigo, 10), u.id]);
+      [await bcrypt.hash(codigo, 12), u.id]);
     const enviado = await correoCodigoLogin(u, codigo, 10);
     if (!enviado) return res.status(503).json({ error: 'No pudimos enviar el código. Intenta más tarde.' });
 
@@ -168,6 +236,7 @@ app.post('/api/auth/verificar-login', async (req, res) => {
       return res.status(401).json({ error: 'Código incorrecto o vencido' });
     }
     await pool.query('UPDATE usuarios SET login_codigo = NULL, login_expira = NULL WHERE id = $1', [u.id]);
+    await registrar(u.id, 'login', req);
     res.json({ token: firmar(u), usuario: { id: u.id, nombre: u.nombre, email: u.email, rol: u.rol } });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
 });
@@ -187,7 +256,7 @@ app.post('/api/auth/recuperar', async (req, res) => {
     }
     const nuevo = nuevoRecuperacion();
     await pool.query('UPDATE usuarios SET password = $1, recuperacion = $2, sesion_version = sesion_version + 1 WHERE id = $3',
-      [await bcrypt.hash(String(password), 10), await bcrypt.hash(nuevo, 10), u.id]);
+      [await bcrypt.hash(String(password), 12), await bcrypt.hash(nuevo, 12), u.id]);
     res.json({ mensaje: 'Contraseña actualizada', codigoRecuperacion: nuevo });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
 });
@@ -207,7 +276,7 @@ app.post('/api/auth/olvide', async (req, res) => {
     if (u) {
       const codigo = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
       await pool.query("UPDATE usuarios SET reset_codigo = $1, reset_expira = NOW() + ($2 || ' minutes')::interval WHERE id = $3",
-        [await bcrypt.hash(codigo, 10), String(MIN_CODIGO), u.id]);
+        [await bcrypt.hash(codigo, 12), String(MIN_CODIGO), u.id]);
       await correoCodigo(u, codigo, MIN_CODIGO);
     }
     res.json(generica); // misma respuesta exista o no el correo
@@ -229,7 +298,7 @@ app.post('/api/auth/restablecer', async (req, res) => {
       return res.status(400).json({ error: 'Código incorrecto o vencido' });
     }
     await pool.query('UPDATE usuarios SET password = $1, reset_codigo = NULL, reset_expira = NULL, sesion_version = sesion_version + 1 WHERE id = $2',
-      [await bcrypt.hash(String(password), 10), u.id]);
+      [await bcrypt.hash(String(password), 12), u.id]);
     correoPasswordCambiada(u);
     res.json({ mensaje: 'Contraseña actualizada' });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
@@ -248,7 +317,8 @@ app.post('/api/auth/cambiar-password', autenticar, async (req, res) => {
     }
     const act = await pool.query(
       'UPDATE usuarios SET password = $1, sesion_version = sesion_version + 1 WHERE id = $2 RETURNING id, nombre, email, rol, sesion_version',
-      [await bcrypt.hash(String(nueva), 10), req.usuario.id]);
+      [await bcrypt.hash(String(nueva), 12), req.usuario.id]);
+    await registrar(req.usuario.id, 'password_cambiada', req);
     correoPasswordCambiada({ email: req.usuario.email, nombre: act.rows[0].nombre });
     // Cierra las demás sesiones; esta sigue abierta con un token nuevo.
     res.json({ mensaje: 'Contraseña actualizada', token: firmar(act.rows[0]) });
@@ -265,7 +335,7 @@ app.post('/api/auth/nuevo-codigo-recuperacion', autenticar, async (req, res) => 
       return res.status(400).json({ error: 'La contraseña actual no es correcta' });
     }
     const nuevo = nuevoRecuperacion();
-    await pool.query('UPDATE usuarios SET recuperacion = $1 WHERE id = $2', [await bcrypt.hash(nuevo, 10), req.usuario.id]);
+    await pool.query('UPDATE usuarios SET recuperacion = $1 WHERE id = $2', [await bcrypt.hash(nuevo, 12), req.usuario.id]);
     res.json({ codigoRecuperacion: nuevo });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
 });
