@@ -2,6 +2,7 @@
 const API = 'https://api.brevo.com/v3/smtp/email';
 const activo = () => Boolean(process.env.BREVO_API_KEY && process.env.MAIL_FROM);
 const SOPORTE = 'lazzosoporte@gmail.com';
+const { lineaDePais } = require('./lineas');
 
 async function enviarCorreo({ para, nombre, asunto, html, texto }) {
   if (!activo()) { console.warn('[mail] Brevo no configurado (faltan BREVO_API_KEY / MAIL_FROM). No se envió:', asunto); return false; }
@@ -94,6 +95,18 @@ const correoPasswordCambiada = (u) => enviarCorreo({
   texto: 'Tu contraseña de Lazzo se actualizó. Si no fuiste tú, restablécela de inmediato.',
 });
 
+// Línea de crisis del país del padre. Si el país no tiene una línea verificada, se indica buscarla.
+const notaLinea = (pais) => {
+  const l = lineaDePais(pais);
+  if (!l) return 'Si hay riesgo inmediato, llama al número de emergencias de tu país o busca una línea de crisis en findahelpline.com.';
+  return `Si hay riesgo inmediato, llama al ${l.emergencia ? `<b>${esc(l.emergencia)}</b> o a ` : ''}<b>${esc(l.nombre)}: ${esc(l.linea)}</b> (${esc(l.nota)}).`;
+};
+const textoLinea = (pais) => {
+  const l = lineaDePais(pais);
+  if (!l) return 'Si hay riesgo inmediato, llama al número de emergencias de tu país o busca una línea de crisis en findahelpline.com.';
+  return `Si hay riesgo inmediato, llama al ${l.emergencia ? `${l.emergencia} o a ` : ''}${l.nombre}: ${l.linea}.`;
+};
+
 // Aviso a padres cuando el diario detecta señales de riesgo.
 const correoAlertaPadres = (padre, hijoNombre, alerta) => {
   const etiqueta = { suicidio: 'pensamientos de suicidio', autolesion: 'autolesiones',
@@ -105,9 +118,9 @@ const correoAlertaPadres = (padre, hijoNombre, alerta) => {
       preheader: `Detectamos señales de ${etiqueta} en el espacio de ${hijoNombre}.`,
       titulo: `Señales de bienestar en ${esc(hijoNombre)}`,
       cuerpo: `Hola ${esc(padre.nombre)}. En el espacio personal de ${esc(hijoNombre)} detectamos señales de <b>${esc(etiqueta)}</b>. Esto es lo que escribió:<br><br><i>&ldquo;${esc(alerta.extracto)}&rdquo;</i>`,
-      nota: 'Te recomendamos hablar con calma con tu hijo/a hoy, sin juzgar. Si hay riesgo inmediato, llama al <b>911</b> o a la <b>Línea de la Vida: 800 911 2000</b> (gratuita, 24 horas).',
+      nota: `Te recomendamos hablar con calma con tu hijo/a hoy, sin juzgar. ${notaLinea(padre.pais)}`,
     }),
-    texto: `Detectamos señales de ${etiqueta} en ${hijoNombre}. Escribió: "${alerta.extracto}". Habla con él/ella hoy. Emergencias: 911. Línea de la Vida: 800 911 2000.`,
+    texto: `Detectamos señales de ${etiqueta} en ${hijoNombre}. Escribió: "${alerta.extracto}". Habla con él/ella hoy. ${textoLinea(padre.pais)}`,
   });
 };
 
