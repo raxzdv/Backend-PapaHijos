@@ -5,7 +5,7 @@ const { Pool } = require('pg');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
-const { correoCodigo, correoBienvenida, correoPasswordCambiada, correoAlertaPadres, correoCodigoLogin } = require('./mailer');
+const { correoCodigo, correoBienvenida, correoPasswordCambiada, correoAlertaPadres, correoCodigoLogin, correoSalidaHijo } = require('./mailer');
 const { analizarTexto } = require('./riesgo');
 
 if (!process.env.JWT_SECRET) { console.error('Falta la variable JWT_SECRET'); process.exit(1); }
@@ -124,6 +124,15 @@ async function prepararBD() {
         actualizado_en TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
         PRIMARY KEY (hijo_id, dia, paquete)
       );
+      CREATE TABLE IF NOT EXISTS avisos_padres (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        padre_id UUID REFERENCES usuarios(id) ON DELETE CASCADE,
+        hijo_id UUID REFERENCES usuarios(id) ON DELETE CASCADE,
+        tipo TEXT NOT NULL,
+        visto BOOLEAN DEFAULT FALSE,
+        creado_en TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_avisos_padre ON avisos_padres(padre_id, visto);
     `);
     console.log('Base de datos lista');
   } catch (e) { console.error('No se pudo preparar la base de datos:', e.message); }
@@ -601,6 +610,51 @@ app.get('/api/uso/:hijoId', autenticar, soloPadres, async (req, res) => {
 });
 
 app.get('/api/salud', (req, res) => res.json({ status: 'ok', hora: new Date() }));
+// ---------- AVISOS A PAPÁS ----------
+// El hijo avisa al cerrar sesión. Se guarda un aviso por cada papá vinculado y se envía un correo.
+app.post('/api/avisos/salida', autenticar, soloHijos, async (req, res) => {
+  try {
+    if (!limitar('salida:' + req.usuario.id, 5, 60 * 60 * 1000)) return res.json({ ok: true });
+    const padres = await pool.query(
+      `SELECT v.padre_id, p.email, p.nombre, h.nombre AS hijo_nombre
+       FROM vinculaciones v
+       JOIN usuarios p ON p.id = v.padre_id
+       JOIN usuarios h ON h.id = v.hijo_id
+       WHERE v.hijo_id = $1 AND v.activo = TRUE`,
+      [req.usuario.id]
+    );
+    for (const p of padres.rows) {
+      await pool.query('INSERT INTO avisos_padres (padre_id, hijo_id, tipo) VALUES ($1, $2, $3)', [p.padre_id, req.usuario.id, 'salida']);
+      correoSalidaHijo(p, p.hijo_nombre); // sin await: el correo no retrasa la salida
+    }
+    res.json({ ok: true, avisados: padres.rows.length });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error al avisar' }); }
+});
+
+// Avisos de los hijos vinculados (solo vinculaciones activas).
+app.get('/api/avisos', autenticar, soloPadres, async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT a.id, a.tipo, a.visto, a.creado_en, u.nombre AS hijo_nombre
+       FROM avisos_padres a
+       JOIN usuarios u ON u.id = a.hijo_id
+       JOIN vinculaciones v ON v.padre_id = a.padre_id AND v.hijo_id = a.hijo_id AND v.activo = TRUE
+       WHERE a.padre_id = $1
+       ORDER BY a.creado_en DESC LIMIT 50`,
+      [req.usuario.id]
+    );
+    res.json({ avisos: r.rows });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error al obtener avisos' }); }
+});
+
+// El papá marca sus avisos como vistos al abrir la pestaña Alertas.
+app.post('/api/avisos/marcar-vistos', autenticar, soloPadres, async (req, res) => {
+  try {
+    await pool.query('UPDATE avisos_padres SET visto = TRUE WHERE padre_id = $1 AND visto = FALSE', [req.usuario.id]);
+    res.json({ ok: true });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
+});
+
 // 404 y errores siempre en JSON genérico: nunca se devuelven trazas ni HTML de Express.
 app.use((req, res) => res.status(404).json({ error: 'No encontrado' }));
 app.use((err, req, res, next) => {
