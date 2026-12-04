@@ -5,7 +5,7 @@ const { Pool } = require('pg');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
-const { correoCodigo, correoBienvenida, correoPasswordCambiada, correoAlertaPadres, correoCodigoLogin, correoSalidaHijo } = require('./mailer');
+const { correoCodigo, correoBienvenida, correoPasswordCambiada, correoAlertaPadres, correoCodigoLogin, correoSalidaHijo, correoBusquedaApagada } = require('./mailer');
 const { analizarTexto } = require('./riesgo');
 
 if (!process.env.JWT_SECRET) { console.error('Falta la variable JWT_SECRET'); process.exit(1); }
@@ -123,6 +123,11 @@ async function prepararBD() {
         minutos INTEGER NOT NULL CHECK (minutos >= 0),
         actualizado_en TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
         PRIMARY KEY (hijo_id, dia, paquete)
+      );
+      CREATE TABLE IF NOT EXISTS busqueda_estado (
+        hijo_id UUID PRIMARY KEY REFERENCES usuarios(id) ON DELETE CASCADE,
+        activo BOOLEAN NOT NULL,
+        actualizado_en TIMESTAMP WITH TIME ZONE DEFAULT NOW()
       );
       CREATE TABLE IF NOT EXISTS avisos_padres (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -665,6 +670,7 @@ const SISTEMA_LOOPI = `Eres Loopi, el asistente de la app Lazzo para niños y ad
 Reglas:
 - Eres una IA. Si te preguntan, di que eres un asistente de Lazzo, no una persona. No finjas tener sentimientos ni digas que quieres a alguien.
 - No eres amigo ni pareja. Anima al niño a hablar con adultos de confianza: familia, maestros u otros adultos.
+- Si te preguntan quién es el dueño, creador o responsable de Lazzo, responde que Lazzo es de Matheo Calderon Gonzalez. No inventes más datos sobre él.
 - Puedes hablar de escuela, pasatiempos, juegos, cómo se siente hoy y dudas sobre la app Lazzo.
 - No hables de sexo, drogas, alcohol, armas, violencia, dietas extremas ni de cómo hacerse daño. Si preguntan, di amablemente que eso no lo puedes ayudar y sugiere hablar con un adulto de confianza.
 - Si el niño habla de tristeza, miedo, enojo fuerte o de hacerse daño, responde con empatía, anímalo a contárselo a un adulto y recuerda que puede llamar a la línea de crisis de su país.
@@ -722,6 +728,64 @@ app.post('/api/loopi/mensaje', autenticar, soloHijos, async (req, res) => {
     // Filtro de salida: si la IA menciona un tema prohibido, se cambia por una respuesta fija.
     if (!respuesta || BLOQUEADAS_LOOPI.test(respuesta)) respuesta = RESPUESTA_NO_LOOPI;
     res.json({ respuesta, crisis: false });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
+});
+
+// ---------- BÚSQUEDAS (servicio de accesibilidad de Android, lo activa el hijo/a) ----------
+// Llega el texto de cada búsqueda. Solo si indica riesgo se guarda y se avisa a los papás; las demás se descartan.
+app.post('/api/busquedas', autenticar, soloHijos, async (req, res) => {
+  try {
+    const consulta = req.body?.consulta;
+    if (typeof consulta !== 'string' || !consulta.trim() || consulta.length > 200) return res.status(400).json({ error: 'Texto requerido' });
+    if (!limitar('busq:' + req.usuario.id, 400, 24 * 60 * 60 * 1000)) return res.json({ ok: true });
+    const { riesgo, categoria, palabras } = analizarTexto(consulta);
+    if (riesgo !== 'bajo') {
+      const texto = ('Búsqueda en internet: ' + consulta.trim()).slice(0, 2000);
+      const ins = await pool.query(
+        'INSERT INTO alertas_ia (hijo_id, texto, riesgo, categoria, palabras_detectadas) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+        [req.usuario.id, texto, riesgo, categoria, palabras]);
+      await avisarPadres(req.usuario.id, { id: ins.rows[0].id, riesgo, categoria, texto, origen: 'busqueda' });
+    }
+    res.json({ ok: true });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
+});
+
+// El teléfono dice si la protección está activa. Si pasa de activa a apagada, se avisa a los papás.
+app.post('/api/busquedas/estado', autenticar, soloHijos, async (req, res) => {
+  try {
+    const activo = req.body?.activo === true;
+    if (!limitar('bq-estado:' + req.usuario.id, 30, 60 * 60 * 1000)) return res.json({ ok: true });
+    const previo = await pool.query('SELECT activo FROM busqueda_estado WHERE hijo_id = $1', [req.usuario.id]);
+    await pool.query(
+      `INSERT INTO busqueda_estado (hijo_id, activo, actualizado_en) VALUES ($1, $2, NOW())
+       ON CONFLICT (hijo_id) DO UPDATE SET activo = $2, actualizado_en = NOW()`, [req.usuario.id, activo]);
+    if (previo.rows[0]?.activo === true && !activo) {
+      const padres = await pool.query(
+        `SELECT v.padre_id, p.email, p.nombre, h.nombre AS hijo_nombre
+         FROM vinculaciones v
+         JOIN usuarios p ON p.id = v.padre_id
+         JOIN usuarios h ON h.id = v.hijo_id
+         WHERE v.hijo_id = $1 AND v.activo = TRUE`, [req.usuario.id]);
+      for (const p of padres.rows) {
+        await pool.query('INSERT INTO avisos_padres (padre_id, hijo_id, tipo) VALUES ($1, $2, $3)', [p.padre_id, req.usuario.id, 'busqueda_off']);
+        correoBusquedaApagada(p, p.hijo_nombre); // sin await
+      }
+    }
+    res.json({ ok: true });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
+});
+
+// Estado de la protección de cada hijo vinculado (activa / apagada / nunca activada) y última señal.
+app.get('/api/busquedas/estado', autenticar, soloPadres, async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT u.id, u.nombre AS hijo_nombre, e.activo, e.actualizado_en
+       FROM vinculaciones v
+       JOIN usuarios u ON u.id = v.hijo_id
+       LEFT JOIN busqueda_estado e ON e.hijo_id = v.hijo_id
+       WHERE v.padre_id = $1 AND v.activo = TRUE
+       ORDER BY u.nombre`, [req.usuario.id]);
+    res.json({ hijos: r.rows });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
 });
 
