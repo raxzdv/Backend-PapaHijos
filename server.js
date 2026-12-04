@@ -659,7 +659,7 @@ app.post('/api/avisos/marcar-vistos', autenticar, soloPadres, async (req, res) =
 // No se guardan conversaciones. Si hay señales de riesgo: se avisa a los papás (igual que el diario)
 // y se responde con un mensaje fijo y la línea de crisis, sin pasar por la IA.
 // Si un modelo se retira (404/410), se prueba el siguiente. LOOPI_MODELO tiene prioridad.
-const LOOPI_MODELOS = [...new Set([process.env.LOOPI_MODELO, 'google/gemma-4-31b-it', 'deepseek-ai/deepseek-v4.1-flash'].filter(Boolean))];
+const LOOPI_MODELOS = [...new Set([process.env.LOOPI_MODELO, 'nvidia/nemotron-3-ultra-550b-a55b', 'nvidia/nemotron-3.5-lightning-30b-a3b'].filter(Boolean))];
 const NVIDIA_URL = process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1';
 const SISTEMA_LOOPI = `Eres Loopi, el asistente de la app Lazzo para niños y adolescentes. Hablas en español sencillo y cálido, con frases cortas.
 Reglas:
@@ -711,9 +711,9 @@ app.post('/api/loopi/mensaje', autenticar, soloHijos, async (req, res) => {
         method: 'POST',
         headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ model: modelo, max_tokens: 250, temperature: 0.5, messages: [{ role: 'system', content: SISTEMA_LOOPI }, ...mensajes] }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(30000),
       });
-      if (r.ok) { data = await r.json(); break; }
+      if (r.ok) { data = await r.json(); if (String(data.choices?.[0]?.message?.content || '').trim()) break; console.error('[loopi] respuesta vacía con el modelo', modelo); data = null; continue; }
       console.error('[loopi] NVIDIA respondió', r.status, 'con el modelo', modelo, (await r.text().catch(() => '')).slice(0, 300));
       if (r.status !== 404 && r.status !== 410) break; // solo se cambia de modelo si fue retirado
     }
