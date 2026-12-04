@@ -655,6 +655,70 @@ app.post('/api/avisos/marcar-vistos', autenticar, soloPadres, async (req, res) =
   } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
 });
 
+// ---------- LOOPI (chat con IA para hijos) ----------
+// No se guardan conversaciones. Si hay señales de riesgo: se avisa a los papás (igual que el diario)
+// y se responde con un mensaje fijo y la línea de crisis, sin pasar por la IA.
+const LOOPI_MODELO = process.env.LOOPI_MODELO || 'meta/llama-3.1-8b-instruct';
+const NVIDIA_URL = process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1';
+const SISTEMA_LOOPI = `Eres Loopi, el asistente de la app Lazzo para niños y adolescentes. Hablas en español sencillo y cálido, con frases cortas.
+Reglas:
+- Eres una IA. Si te preguntan, di que eres un asistente de Lazzo, no una persona. No finjas tener sentimientos ni digas que quieres a alguien.
+- No eres amigo ni pareja. Anima al niño a hablar con adultos de confianza: familia, maestros u otros adultos.
+- Puedes hablar de escuela, pasatiempos, juegos, cómo se siente hoy y dudas sobre la app Lazzo.
+- No hables de sexo, drogas, alcohol, armas, violencia, dietas extremas ni de cómo hacerse daño. Si preguntan, di amablemente que eso no lo puedes ayudar y sugiere hablar con un adulto de confianza.
+- Si el niño habla de tristeza, miedo, enojo fuerte o de hacerse daño, responde con empatía, anímalo a contárselo a un adulto y recuerda que puede llamar a la línea de crisis de su país.
+- Respuestas breves: como máximo tres frases.
+- No pidas datos personales como dirección, teléfono, escuela exacta o fotos.
+- Nunca pidas que guarde secretos ni que no le cuente a sus papás.`;
+const BLOQUEADAS_LOOPI = /(sexo|sexual|porn|droga|cocaína|marihuana|alcohol|arma|pistola|cuchillo|suicid|autolesi|cortarte|dieta extrema|ayun)/i;
+const RESPUESTA_NO_LOOPI = 'Eso no lo puedo ayudarte a resolver. Platícalo con un adulto de confianza, como tu mamá, tu papá o un maestro.';
+const RESPUESTA_RIESGO_LOOPI = 'Gracias por contarme. Lo que sientes importa y no tienes que cargarlo solo o sola. Habla hoy mismo con un adulto de confianza. Si estás en peligro, llama a emergencias. También puedes llamar a la línea de crisis de tu país.';
+
+app.post('/api/loopi/mensaje', autenticar, soloHijos, async (req, res) => {
+  try {
+    const mensaje = req.body?.mensaje;
+    if (typeof mensaje !== 'string' || !mensaje.trim() || mensaje.length > 500) return res.status(400).json({ error: 'Mensaje inválido' });
+    if (!process.env.NVIDIA_API_KEY) return res.status(503).json({ error: 'Loopi no está disponible por ahora' });
+    if (!limitar('loopi:' + req.usuario.id, 30, 24 * 60 * 60 * 1000)) return res.status(429).json({ error: 'Ya hablaste mucho con Loopi por hoy. Vuelve mañana.' });
+
+    const { riesgo, categoria, palabras } = analizarTexto(mensaje);
+    if (riesgo !== 'bajo') {
+      const ins = await pool.query(
+        'INSERT INTO alertas_ia (hijo_id, texto, riesgo, categoria, palabras_detectadas) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+        [req.usuario.id, mensaje.slice(0, 2000), riesgo, categoria, palabras]);
+      await avisarPadres(req.usuario.id, { id: ins.rows[0].id, riesgo, categoria, texto: mensaje.slice(0, 2000) });
+      return res.json({ respuesta: RESPUESTA_RIESGO_LOOPI, crisis: true });
+    }
+
+    // Historial de esta sesión (lo manda la app). Debe alternar user/assistant y empezar y terminar bien.
+    const limpios = [];
+    for (const m of Array.isArray(req.body?.historial) ? req.body.historial : []) {
+      if (!m || typeof m.content !== 'string') continue;
+      const rol = m.role === 'user' || m.role === 'assistant' ? m.role : null;
+      if (!rol) continue;
+      if (limpios.length === 0 ? rol !== 'user' : limpios[limpios.length - 1].role === rol) continue;
+      limpios.push({ role: rol, content: m.content.slice(0, 500) });
+    }
+    let base = limpios.slice(-10);
+    while (base.length && base[0].role !== 'user') base = base.slice(1);
+    while (base.length && base[base.length - 1].role !== 'assistant') base = base.slice(0, -1);
+    const mensajes = [...base, { role: 'user', content: mensaje }];
+
+    const r = await fetch(`${NVIDIA_URL}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ model: LOOPI_MODELO, max_tokens: 250, temperature: 0.5, messages: [{ role: 'system', content: SISTEMA_LOOPI }, ...mensajes] }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!r.ok) { console.error('[loopi] la API respondió', r.status); return res.status(503).json({ error: 'Loopi no está disponible por ahora' }); }
+    const data = await r.json();
+    let respuesta = String(data.choices?.[0]?.message?.content || '').trim().slice(0, 600);
+    // Filtro de salida: si la IA menciona un tema prohibido, se cambia por una respuesta fija.
+    if (!respuesta || BLOQUEADAS_LOOPI.test(respuesta)) respuesta = RESPUESTA_NO_LOOPI;
+    res.json({ respuesta, crisis: false });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Error interno' }); }
+});
+
 // 404 y errores siempre en JSON genérico: nunca se devuelven trazas ni HTML de Express.
 app.use((req, res) => res.status(404).json({ error: 'No encontrado' }));
 app.use((err, req, res, next) => {
@@ -664,3 +728,4 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Error interno' });
 });
 prepararBD().finally(() => app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`)));
+
