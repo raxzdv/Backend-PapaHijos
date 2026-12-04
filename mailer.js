@@ -107,6 +107,32 @@ const textoLinea = (pais) => {
   return `Si hay riesgo inmediato, llama al ${l.emergencia ? `${l.emergencia} o a ` : ''}${l.nombre}: ${l.linea}.`;
 };
 
+// Aviso a los papás cuando el hijo cierra sesión en la app.
+const correoSalidaHijo = (padre, hijoNombre) => enviarCorreo({
+  para: padre.email, nombre: padre.nombre,
+  asunto: `Lazzo: ${hijoNombre} cerró sesión`,
+  html: plantilla({
+    preheader: `${hijoNombre} cerró sesión en Lazzo.`,
+    titulo: `${esc(hijoNombre)} cerró sesión`,
+    cuerpo: `Hola ${esc(padre.nombre)}. ${esc(hijoNombre)} cerró sesión en la app de Lazzo, así que ya no se comparte su ubicación ni su uso de apps desde ese teléfono.`,
+    nota: 'Si tienes dudas, habla con tu hijo/a. El aviso también aparece en la pestaña Alertas de la app.',
+  }),
+  texto: `${hijoNombre} cerró sesión en Lazzo. Ya no se comparte su ubicación ni su uso de apps desde ese teléfono.`,
+});
+
+// Aviso a los papás cuando el hijo apaga la protección de búsquedas en Android.
+const correoBusquedaApagada = (padre, hijoNombre) => enviarCorreo({
+  para: padre.email, nombre: padre.nombre,
+  asunto: `Lazzo: ${hijoNombre} apagó la protección de búsquedas`,
+  html: plantilla({
+    preheader: `${hijoNombre} apagó la protección de búsquedas de Lazzo.`,
+    titulo: `${esc(hijoNombre)} apagó la protección de búsquedas`,
+    cuerpo: `Hola ${esc(padre.nombre)}. ${esc(hijoNombre)} desactivó la protección de búsquedas de Lazzo en su teléfono, así que Lazzo ya no puede avisarte si busca algo que indique riesgo.`,
+    nota: 'Puede haberlo hecho sin querer. Te recomendamos hablar con calma con tu hijo/a. El aviso también aparece en la pestaña Alertas de la app.',
+  }),
+  texto: `${hijoNombre} apagó la protección de búsquedas de Lazzo. Lazzo ya no puede avisarte de búsquedas de riesgo en ese teléfono. Habla con calma con él/ella.`,
+});
+
 // Aviso a padres cuando el diario detecta señales de riesgo.
 const correoAlertaPadres = (padre, hijoNombre, alerta) => {
   const etiqueta = { suicidio: 'pensamientos de suicidio', autolesion: 'autolesiones',
@@ -115,13 +141,13 @@ const correoAlertaPadres = (padre, hijoNombre, alerta) => {
     para: padre.email, nombre: padre.nombre,
     asunto: `Lazzo: señales de bienestar en ${hijoNombre}`,
     html: plantilla({
-      preheader: `Detectamos señales de ${etiqueta} en el espacio de ${hijoNombre}.`,
+      preheader: alerta.origen === 'busqueda' ? `Detectamos una búsqueda con señales de ${etiqueta} de ${hijoNombre}.` : `Detectamos señales de ${etiqueta} en el espacio de ${hijoNombre}.`,
       titulo: `Señales de bienestar en ${esc(hijoNombre)}`,
-      cuerpo: `Hola ${esc(padre.nombre)}. En el espacio personal de ${esc(hijoNombre)} detectamos señales de <b>${esc(etiqueta)}</b>. Esto es lo que escribió:<br><br><i>&ldquo;${esc(alerta.extracto)}&rdquo;</i>`,
+      cuerpo: `Hola ${esc(padre.nombre)}. ${alerta.origen === 'busqueda' ? `En una búsqueda de internet de ${esc(hijoNombre)}` : `En el espacio personal de ${esc(hijoNombre)}`} detectamos señales de <b>${esc(etiqueta)}</b>. Esto es lo que ${alerta.origen === 'busqueda' ? 'buscó' : 'escribió'}:<br><br><i>&ldquo;${esc(alerta.extracto)}&rdquo;</i>`,
       nota: `Te recomendamos hablar con calma con tu hijo/a hoy, sin juzgar. ${notaLinea(padre.pais)}`,
     }),
     texto: `Detectamos señales de ${etiqueta} en ${hijoNombre}. Escribió: "${alerta.extracto}". Habla con él/ella hoy. ${textoLinea(padre.pais)}`,
   });
 };
 
-module.exports = { enviarCorreo, correoCodigo, correoBienvenida, correoPasswordCambiada, correoAlertaPadres, correoCodigoLogin, activo };
+module.exports = { enviarCorreo, correoCodigo, correoBienvenida, correoPasswordCambiada, correoAlertaPadres, correoCodigoLogin, correoSalidaHijo, correoBusquedaApagada, activo };
